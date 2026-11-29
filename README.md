@@ -7,8 +7,6 @@ heads up: most of this was built with ai while i learn rust. code feedback is ve
 
 ![demo](demo.gif)
 
-i tried other tui file managers, but i was not really a fan. i wanted to make another option, for people that prefer a carded look.
-
 - **zero config.** just run it
 - **card-style layout** instead of three crowded columns
 - **file menu on enter.** open, open with, rename, delete, copy, cut, new file/folder
