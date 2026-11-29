@@ -3,7 +3,7 @@
 
 a lazy tui file manager. no setup, no docs needed. type `lazyfm` in a directory and you're in it.
 
-heads up: most of this was built with ai while i learn rust. code feedback is very welcome and appreciated and welcome from anybody. :)
+heads up: most of this was built with ai while i learn rust. code feedback is very welcome and appreciated from anybody. :)
 
 ![demo](demo.gif)
 
