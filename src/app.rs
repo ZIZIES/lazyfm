@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
 use crate::action::Action;
-use crate::apps;
+use crate::apps::{self, Cmd};
 use crate::entry::{self, Entry};
 use crate::fsops;
 use crate::icons::IconTheme;
@@ -88,6 +88,13 @@ pub struct Clipboard {
     pub cut: bool,
 }
 
+/// A terminal program waiting to run. `App` doesn't own the terminal, so it
+/// leaves this for the main loop, which steps aside, runs it, and comes back.
+pub struct Launch {
+    pub cmd: Cmd,
+    pub path: PathBuf,
+}
+
 pub struct App {
     pub tabs: Vec<Tab>,
     pub active: usize,
@@ -100,6 +107,7 @@ pub struct App {
     pub clipboard: Option<Clipboard>,
     pub status: String,
     pub log: Vec<String>,
+    pub pending: Option<Launch>,
 }
 
 impl App {
@@ -123,6 +131,7 @@ impl App {
             clipboard: None,
             status: String::new(),
             log: Vec::new(),
+            pending: None,
         };
         app.set_status("welcome to lazyfm. the keys are down at the bottom.".to_string());
         Ok(app)
@@ -171,6 +180,7 @@ impl App {
             }
             Action::Enter => self.enter(),
             Action::Menu => self.open_menu(),
+            Action::Edit => self.edit_selected(),
             Action::Parent => self.go_parent(),
             Action::ToggleHidden => {
                 self.settings.show_hidden = !self.settings.show_hidden;
@@ -343,6 +353,10 @@ impl App {
                 self.overlay = None;
                 self.open_selected();
             }
+            MenuAction::Edit => {
+                self.overlay = None;
+                self.edit_selected();
+            }
             MenuAction::OpenWith => self.open_with_menu(),
             MenuAction::OpenWithApp(program) => {
                 self.overlay = None;
@@ -390,13 +404,16 @@ impl App {
             .tab()
             .selected()
             .filter(|e| e.name != "..")
-            .map(|e| e.name.clone());
-        let Some(name) = selected else {
+            .map(|e| (e.name.clone(), e.is_dir));
+        let Some((name, is_dir)) = selected else {
             self.open_dir_menu();
             return;
         };
-        let items = vec![
-            MenuItem::new("open", MenuAction::Open),
+        let mut items = vec![MenuItem::new("open", MenuAction::Open)];
+        if !is_dir {
+            items.push(MenuItem::new(edit_label(), MenuAction::Edit));
+        }
+        items.extend([
             MenuItem::new("open with...", MenuAction::OpenWith),
             MenuItem::new("rename", MenuAction::Rename),
             MenuItem::new("delete", MenuAction::Delete),
@@ -404,7 +421,7 @@ impl App {
             MenuItem::new("cut", MenuAction::Cut),
             MenuItem::new("new...", MenuAction::New),
             MenuItem::new("more...", MenuAction::More),
-        ];
+        ]);
         self.overlay = Some(Overlay::Menu(Menu {
             title: format!(" {name} "),
             items,
@@ -627,7 +644,29 @@ impl App {
         if entry.is_dir {
             self.chdir(entry.path);
         } else {
-            self.launch("xdg-open", &[], &entry.path);
+            let cmd = Cmd {
+                program: apps::OPENER.to_string(),
+                args: Vec::new(),
+            };
+            self.launch(cmd, false, entry.path);
+        }
+    }
+
+    /// Open the selected file in `$VISUAL` / `$EDITOR` (or a common editor).
+    fn edit_selected(&mut self) {
+        let Some(entry) = self.tab().selected().cloned() else {
+            return;
+        };
+        if entry.is_dir {
+            self.set_status("that's a folder. edit opens files.".to_string());
+            return;
+        }
+        match apps::editor() {
+            Some(cmd) => {
+                let terminal = apps::editor_needs_terminal(&cmd);
+                self.launch(cmd, terminal, entry.path);
+            }
+            None => self.set_status("no editor found. set $EDITOR.".to_string()),
         }
     }
 
@@ -635,38 +674,82 @@ impl App {
         let Some(entry) = self.tab().selected().cloned() else {
             return;
         };
-        self.launch(program, &[], &entry.path);
+        let cmd = Cmd {
+            program: program.to_string(),
+            args: Vec::new(),
+        };
+        let terminal = cmd.needs_terminal();
+        self.launch(cmd, terminal, entry.path);
     }
 
-    fn open_with_command(&mut self, command: &str) {
+    fn open_with_command(&mut self, line: &str) {
         let Some(entry) = self.tab().selected().cloned() else {
             return;
         };
-        let mut parts = command.split_whitespace();
-        let Some(program) = parts.next() else {
+        let Some(cmd) = Cmd::parse(line) else {
             return;
         };
-        let args: Vec<String> = parts.map(str::to_string).collect();
-        self.launch(program, &args, &entry.path);
+        let terminal = cmd.needs_terminal();
+        self.launch(cmd, terminal, entry.path);
     }
 
-    fn launch(&mut self, program: &str, args: &[String], path: &Path) {
-        let result = Command::new(program)
-            .args(args)
-            .arg(path)
+    /// Terminal programs are handed to the main loop (see `Launch`). GUI ones
+    /// start in the background, in their own process group so closing the
+    /// terminal doesn't take them down, with a thread that waits on them so
+    /// they don't hang around as zombies.
+    fn launch(&mut self, cmd: Cmd, terminal: bool, path: PathBuf) {
+        if terminal {
+            self.pending = Some(Launch { cmd, path });
+            return;
+        }
+        use std::os::unix::process::CommandExt;
+        let result = Command::new(&cmd.program)
+            .args(&cmd.args)
+            .arg(&path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .process_group(0)
             .spawn();
         match result {
-            Ok(_) => {
-                let msg = format!("launched {} on {}.", program, path.display());
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                let msg = format!("launched {} on {}.", cmd.program, path.display());
                 self.set_status(msg);
             }
             Err(err) => {
-                let msg = format!("couldn't launch {program}: {err}");
+                let msg = format!("couldn't launch {}: {err}", cmd.program);
                 self.set_status(msg);
             }
+        }
+    }
+
+    /// Called by the main loop after a terminal program exits.
+    pub fn finished_launch(
+        &mut self,
+        launch: &Launch,
+        result: std::io::Result<std::process::ExitStatus>,
+    ) {
+        let program = &launch.cmd.program;
+        let msg = match result {
+            Ok(status) if status.success() => format!("back from {program}."),
+            Ok(status) => format!("{program} exited with {status}."),
+            Err(err) => format!("couldn't launch {program}: {err}"),
+        };
+        self.set_status(msg);
+        let hidden = self.settings.show_hidden;
+        let path = launch.path.clone();
+        self.tab_mut().refresh(hidden);
+        self.select_path(&path);
+    }
+
+    /// Put the cursor on `path` if it's in the current listing.
+    fn select_path(&mut self, path: &Path) {
+        let tab = self.tab_mut();
+        if let Some(i) = tab.entries.iter().position(|e| e.path == path) {
+            tab.cursor = i;
         }
     }
 
@@ -814,10 +897,7 @@ impl App {
     fn refresh_keep(&mut self, path: &Path) {
         let hidden = self.settings.show_hidden;
         self.tab_mut().refresh(hidden);
-        let tab = self.tab_mut();
-        if let Some(i) = tab.entries.iter().position(|e| e.path == path) {
-            tab.cursor = i;
-        }
+        self.select_path(path);
     }
 
     fn go_parent(&mut self) {
@@ -846,6 +926,14 @@ impl App {
         tab.cwd = path;
         tab.cursor = 0;
         tab.refresh(hidden);
+    }
+}
+
+/// "edit (nvim)" when we know the editor, plain "edit" otherwise.
+fn edit_label() -> String {
+    match apps::editor() {
+        Some(cmd) => format!("edit ({})", cmd.name()),
+        None => "edit".to_string(),
     }
 }
 
@@ -920,13 +1008,14 @@ mod tests {
         select(&mut app, "note.txt");
 
         app.handle_key(key(KeyCode::Enter));
-        assert_eq!(menu(&app).items.len(), 8);
+        assert_eq!(menu(&app).items.len(), 9);
         assert!(menu(&app).parent.is_none());
 
-        // j past "open"/"open with" onto "rename"; choosing it swaps the menu
-        // for a prefilled prompt.
-        app.handle_key(key(KeyCode::Char('j')));
-        app.handle_key(key(KeyCode::Char('j')));
+        // j past "open"/"edit"/"open with" onto "rename"; choosing it swaps the
+        // menu for a prefilled prompt.
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Char('j')));
+        }
         app.handle_key(key(KeyCode::Enter));
         match &app.overlay {
             Some(Overlay::Prompt(p)) => assert_eq!(p.input.iter().collect::<String>(), "note.txt"),
@@ -961,6 +1050,7 @@ mod tests {
 
         app.handle_key(key(KeyCode::Char('m')));
         assert!(menu(&app).parent.is_none());
+        app.handle_key(key(KeyCode::Char('j'))); // "edit"
         app.handle_key(key(KeyCode::Char('j'))); // "open with..."
         app.handle_key(key(KeyCode::Enter));
         assert!(menu(&app).parent.is_some());
@@ -985,7 +1075,7 @@ mod tests {
 
         // m -> down to "copy" -> enter.
         app.handle_key(key(KeyCode::Char('m')));
-        for _ in 0..4 {
+        for _ in 0..5 {
             app.handle_key(key(KeyCode::Char('j')));
         }
         app.handle_key(key(KeyCode::Enter));
@@ -995,7 +1085,7 @@ mod tests {
         app.chdir(dir.join("dest"));
         select(&mut app, "keep.txt");
         app.handle_key(key(KeyCode::Char('m')));
-        for _ in 0..7 {
+        for _ in 0..8 {
             app.handle_key(key(KeyCode::Char('j')));
         }
         app.handle_key(key(KeyCode::Enter));
@@ -1022,7 +1112,7 @@ mod tests {
 
         // m -> down to "new..." -> "file..." -> type a name.
         app.handle_key(key(KeyCode::Char('m')));
-        for _ in 0..6 {
+        for _ in 0..7 {
             app.handle_key(key(KeyCode::Char('j')));
         }
         app.handle_key(key(KeyCode::Enter));
@@ -1036,7 +1126,7 @@ mod tests {
 
         // same again, but "folder...".
         app.handle_key(key(KeyCode::Char('m')));
-        for _ in 0..6 {
+        for _ in 0..7 {
             app.handle_key(key(KeyCode::Char('j')));
         }
         app.handle_key(key(KeyCode::Enter));

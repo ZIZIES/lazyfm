@@ -9,6 +9,7 @@ pub enum Action {
     PageUp,
     Enter,
     Menu,
+    Edit,
     Parent,
     ToggleHidden,
     Refresh,

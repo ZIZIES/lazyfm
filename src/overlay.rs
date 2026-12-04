@@ -13,6 +13,7 @@ pub enum Overlay {
 #[derive(Clone, PartialEq, Eq)]
 pub enum MenuAction {
     Open,
+    Edit,
     OpenWith,
     OpenWithApp(String),
     OpenWithCustom,

@@ -25,6 +25,7 @@ pub fn map(key: KeyEvent) -> Option<Action> {
         KeyCode::PageUp => Some(Action::PageUp),
         KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => Some(Action::Enter),
         KeyCode::Char('m') => Some(Action::Menu),
+        KeyCode::Char('e') => Some(Action::Edit),
         KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => Some(Action::Parent),
         KeyCode::Char('.') => Some(Action::ToggleHidden),
         KeyCode::Char('r') => Some(Action::Refresh),
