@@ -11,7 +11,7 @@ use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Para
 
 use crate::app::{App, Focus};
 use crate::entry::Entry;
-use crate::icons;
+use crate::icons::{self, Kind};
 use crate::overlay::{Confirm, Menu, Overlay, Prompt};
 use crate::preview::Preview;
 
@@ -660,25 +660,43 @@ fn name_style(e: &Entry) -> Style {
 }
 
 fn icon_style(e: &Entry) -> Style {
-    let color = match icons::kind_key(e) {
-        "dir" => Color::Blue,
-        "symlink" => Color::Cyan,
-        "exec" | "git" => Color::Green,
-        "c" | "h" | "cpp" | "csharp" | "rust" | "go" | "zig" | "asm" | "wasm" => Color::LightYellow,
-        "python" | "java" | "kotlin" | "scala" | "ruby" | "php" | "lua" | "swift" => {
-            Color::LightRed
+    let color = match icons::kind(e) {
+        Kind::Dir => Color::Blue,
+        Kind::Symlink => Color::Cyan,
+        Kind::Exec | Kind::Git => Color::Green,
+        Kind::C
+        | Kind::H
+        | Kind::Cpp
+        | Kind::CSharp
+        | Kind::Rust
+        | Kind::Go
+        | Kind::Zig
+        | Kind::Asm
+        | Kind::Wasm => Color::LightYellow,
+        Kind::Python
+        | Kind::Java
+        | Kind::Kotlin
+        | Kind::Scala
+        | Kind::Ruby
+        | Kind::Php
+        | Kind::Lua
+        | Kind::Swift => Color::LightRed,
+        Kind::Js | Kind::Ts | Kind::React | Kind::Html | Kind::Css | Kind::Xml | Kind::Docker => {
+            Color::LightCyan
         }
-        "js" | "ts" | "react" | "html" | "css" | "xml" | "docker" => Color::LightCyan,
-        "image" | "video" | "model" => Color::Magenta,
-        "audio" => Color::LightGreen,
-        "archive" | "package" | "iso" | "torrent" => Color::Yellow,
-        "object" | "library" | "dll" | "binary" => Color::LightRed,
-        "sql" | "database" => Color::Cyan,
-        "lock" | "certificate" | "license" => Color::LightRed,
-        "spreadsheet" | "document" | "presentation" | "ebook" | "pdf" | "markdown" => {
-            Color::LightBlue
-        }
-        "font" => Color::LightMagenta,
+        Kind::Image | Kind::Video | Kind::Model => Color::Magenta,
+        Kind::Audio => Color::LightGreen,
+        Kind::Archive | Kind::Package | Kind::Iso | Kind::Torrent => Color::Yellow,
+        Kind::Object | Kind::Library | Kind::Dll | Kind::Binary => Color::LightRed,
+        Kind::Sql | Kind::Database => Color::Cyan,
+        Kind::Lock | Kind::Certificate | Kind::License => Color::LightRed,
+        Kind::Spreadsheet
+        | Kind::Document
+        | Kind::Presentation
+        | Kind::Ebook
+        | Kind::Pdf
+        | Kind::Markdown => Color::LightBlue,
+        Kind::Font => Color::LightMagenta,
         _ => Color::Gray,
     };
     Style::default().fg(color)
