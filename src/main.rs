@@ -1,16 +1,20 @@
 mod action;
 mod app;
 mod apps;
+mod cli;
 mod entry;
 mod fsops;
 mod icons;
 mod jobs;
 mod keymap;
 mod overlay;
+mod preview;
 mod ui;
 
 use std::io;
-use std::process::Command;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 use crossterm::cursor::Show;
@@ -22,7 +26,50 @@ use crossterm::terminal::{
 
 use app::{App, Launch};
 
-fn main() -> io::Result<()> {
+fn main() -> ExitCode {
+    let args = match cli::parse(std::env::args_os().skip(1)) {
+        Ok(cli::Parsed::Run(args)) => args,
+        Ok(cli::Parsed::Help) => {
+            println!("lazyfm {}\n{}", env!("CARGO_PKG_VERSION"), cli::HELP);
+            return ExitCode::SUCCESS;
+        }
+        Ok(cli::Parsed::Version) => {
+            println!("lazyfm {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Err(msg) => {
+            eprintln!("lazyfm: {msg}\ntry 'lazyfm --help'");
+            return ExitCode::from(2);
+        }
+    };
+    // check the path before taking over the terminal, so errors are readable.
+    let start = match args.path.as_deref().map(std::fs::canonicalize).transpose() {
+        Ok(start) => start,
+        Err(err) => {
+            let path = args.path.unwrap_or_default();
+            eprintln!("lazyfm: {}: {err}", path.display());
+            return ExitCode::from(2);
+        }
+    };
+
+    let cwd = match tui(start) {
+        Ok(cwd) => cwd,
+        Err(err) => {
+            eprintln!("lazyfm: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(file) = args.cwd_file
+        && let Err(err) = std::fs::write(&file, cwd.as_os_str().as_bytes())
+    {
+        eprintln!("lazyfm: couldn't write {}: {err}", file.display());
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// Run the ui. Returns the folder the active tab ended up in.
+fn tui(start: Option<PathBuf>) -> io::Result<PathBuf> {
     let mut terminal = ratatui::init();
     // ratatui::init's panic hook restores raw mode and the main screen, but
     // not mouse capture, which would leave the terminal printing escape codes
@@ -33,14 +80,14 @@ fn main() -> io::Result<()> {
         ratatui_hook(info);
     }));
     let _ = execute!(io::stdout(), EnableMouseCapture);
-    let result = run(&mut terminal);
+    let result = run(&mut terminal, start);
     let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
 
-fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
-    let mut app = App::new()?;
+fn run(terminal: &mut ratatui::DefaultTerminal, start: Option<PathBuf>) -> io::Result<PathBuf> {
+    let mut app = App::open(start);
     while !app.should_quit {
         app.tick();
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
@@ -59,7 +106,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
             app.finished_launch(&launch, result);
         }
     }
-    Ok(())
+    Ok(app.tab().cwd.clone())
 }
 
 /// Give the terminal to a program like nvim: leave the alternate screen and

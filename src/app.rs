@@ -15,6 +15,7 @@ use crate::jobs::{Finished, Item, Job, JobKind};
 use crate::overlay::{
     Confirm, ConfirmKind, Menu, MenuAction, MenuItem, Overlay, Prompt, PromptKind,
 };
+use crate::preview::{self, Preview};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -142,9 +143,11 @@ impl Tab {
         self.entries.get(self.cursor)
     }
 
+    /// (folders, files) on screen, not counting `..`.
     pub fn counts(&self) -> (usize, usize) {
-        let dirs = self.entries.iter().filter(|e| e.is_dir).count();
-        (dirs, self.entries.len() - dirs)
+        let shown = self.entries.iter().filter(|e| e.name != "..");
+        let (dirs, files): (Vec<&Entry>, Vec<&Entry>) = shown.partition(|e| e.is_dir);
+        (dirs.len(), files.len())
     }
 }
 
@@ -186,12 +189,32 @@ pub struct App {
     pub pending: Option<Launch>,
     /// the copy/move/trash/delete running in the background, if any.
     pub job: Option<Job>,
+    /// the right panel's preview, and what it was made from.
+    preview: Option<(preview::Key, Preview)>,
 }
 
 impl App {
+    /// Start in the current folder.
+    #[cfg(test)]
     pub fn new() -> io::Result<App> {
+        Ok(App::open(None))
+    }
+
+    /// Start in `start` (a folder, or a file whose folder opens with the file
+    /// selected), or the current folder when there's none.
+    pub fn open(start: Option<PathBuf>) -> App {
         let home = env::var("HOME").unwrap_or_else(|_| "/".to_string());
-        let start = env::current_dir().unwrap_or_else(|_| PathBuf::from(&home));
+        let (start, select) = match start {
+            Some(path) if !path.is_dir() => match path.parent() {
+                Some(parent) => (parent.to_path_buf(), Some(path)),
+                None => (path, None),
+            },
+            Some(path) => (path, None),
+            None => (
+                env::current_dir().unwrap_or_else(|_| PathBuf::from(&home)),
+                None,
+            ),
+        };
         let settings = Settings {
             show_hidden: false,
             icons: IconTheme::Nerd,
@@ -212,13 +235,17 @@ impl App {
             log: Vec::new(),
             pending: None,
             job: None,
+            preview: None,
         };
         app.set_status("welcome to lazyfm. the keys are down at the bottom.".to_string());
         if let Some(err) = err {
             let msg = format!("can't read {}: {err}", app.tab().cwd.display());
             app.set_status(msg);
         }
-        Ok(app)
+        if let Some(path) = select {
+            app.select_path(&path);
+        }
+        app
     }
 
     pub fn tab(&self) -> &Tab {
@@ -227,6 +254,26 @@ impl App {
 
     pub fn tab_mut(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]
+    }
+
+    /// Make sure the preview matches the selection. Only touches the disk
+    /// when the selection (or its mtime/size) changed.
+    pub fn update_preview(&mut self) {
+        let hidden = self.settings.show_hidden;
+        let Some(entry) = self.tab().selected() else {
+            self.preview = None;
+            return;
+        };
+        let key = preview::Key::of(entry, hidden);
+        if self.preview.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let loaded = preview::load(entry, hidden);
+        self.preview = Some((key, loaded));
+    }
+
+    pub fn preview(&self) -> Option<&Preview> {
+        self.preview.as_ref().map(|(_, p)| p)
     }
 
     pub fn left_shows_places(&self) -> bool {

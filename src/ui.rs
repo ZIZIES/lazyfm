@@ -13,6 +13,7 @@ use crate::app::{App, Focus};
 use crate::entry::Entry;
 use crate::icons;
 use crate::overlay::{Confirm, Menu, Overlay, Prompt};
+use crate::preview::Preview;
 
 const LEFT_W: u16 = 26;
 const RIGHT_W: u16 = 38;
@@ -152,16 +153,21 @@ fn draw_top(frame: &mut Frame, area: Rect, app: &mut App) {
     let show_left = area.width >= SHOW_LEFT_AT;
     let show_right = area.width >= SHOW_RIGHT_AT;
 
+    // the preview gets a third of a wide screen, but never less than RIGHT_W.
+    let right_w = RIGHT_W.max(area.width / 3);
     let constraints: Vec<Constraint> = match (show_left, show_right) {
         (true, true) => vec![
             Constraint::Length(LEFT_W),
             Constraint::Min(20),
-            Constraint::Length(RIGHT_W),
+            Constraint::Length(right_w),
         ],
         (true, false) => vec![Constraint::Length(LEFT_W), Constraint::Min(20)],
-        (false, true) => vec![Constraint::Min(20), Constraint::Length(RIGHT_W)],
+        (false, true) => vec![Constraint::Min(20), Constraint::Length(right_w)],
         (false, false) => vec![Constraint::Min(10)],
     };
+    if show_right {
+        app.update_preview();
+    }
 
     let cols = Layout::horizontal(constraints).split(area);
     let mut idx = 0;
@@ -369,37 +375,68 @@ fn draw_right(frame: &mut Frame, area: Rect, app: &App) {
     let focused = app.focus == Focus::Right;
     let tab = app.tab();
     let (dirs, files) = tab.counts();
+    let dim = Style::default().fg(Color::DarkGray);
+    let bold = Style::default().add_modifier(Modifier::BOLD);
 
+    let mut summary = format!(
+        "{dirs} folder{} · {files} file{}",
+        if dirs == 1 { "" } else { "s" },
+        if files == 1 { "" } else { "s" }
+    );
+    if let Some((free, _total)) = fs_space(&tab.cwd) {
+        summary.push_str(&format!(" · {} free", human_size(free)));
+    }
     let mut lines = vec![
-        Line::from(Span::styled(
-            shorten(&tab.cwd),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        kv("entries", format!("{} total", tab.entries.len())),
-        kv("dirs", dirs.to_string()),
-        kv("files", files.to_string()),
+        Line::from(Span::styled(shorten(&tab.cwd), bold)),
+        Line::from(Span::styled(summary, dim)),
     ];
 
-    if let Some((free, total)) = fs_space(&tab.cwd) {
+    if let Some(sel) = tab.selected().filter(|e| e.name != "..") {
         lines.push(Line::from(""));
-        lines.push(kv("disk", format!("{} free", human_size(free))));
-        lines.push(kv("of", human_size(total)));
+        let mut header = vec![Span::styled(sel.name.clone(), bold)];
+        if !sel.is_dir {
+            header.push(Span::styled(format!("  {}", human_size(sel.size)), dim));
+        }
+        lines.push(Line::from(header));
+        lines.extend(preview_lines(app));
     }
 
-    if let Some(sel) = tab.selected()
-        && !sel.is_dir
-    {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "selection",
-            Style::default().fg(Color::DarkGray),
-        )));
-        lines.push(kv("name", sel.name.clone()));
-        lines.push(kv("size", human_size(sel.size)));
-    }
+    frame.render_widget(Paragraph::new(lines).block(panel("preview", focused)), area);
+}
 
-    frame.render_widget(Paragraph::new(lines).block(panel("info", focused)), area);
+fn preview_lines(app: &App) -> Vec<Line<'static>> {
+    let dim = Style::default().fg(Color::DarkGray);
+    match app.preview() {
+        None | Some(Preview::Nothing) => Vec::new(),
+        Some(Preview::Empty) => vec![Line::from(Span::styled("(empty)", dim))],
+        Some(Preview::Binary) => vec![Line::from(Span::styled("binary file, no preview.", dim))],
+        Some(Preview::Error(err)) => vec![Line::from(Span::styled(
+            format!("can't preview: {err}"),
+            Style::default().fg(Color::Red),
+        ))],
+        Some(Preview::Text(text)) => text
+            .iter()
+            .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(Color::Gray))))
+            .collect(),
+        Some(Preview::Folder { entries, more }) => {
+            let mut lines: Vec<Line> = entries
+                .iter()
+                .map(|e| {
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{} ", icons::glyph(app.settings.icons, e)),
+                            icon_style(e),
+                        ),
+                        Span::styled(e.name.clone(), name_style(e)),
+                    ])
+                })
+                .collect();
+            if *more > 0 {
+                lines.push(Line::from(Span::styled(format!("...and {more} more"), dim)));
+            }
+            lines
+        }
+    }
 }
 
 fn draw_log(frame: &mut Frame, area: Rect, app: &App) {
