@@ -46,20 +46,30 @@ pub struct Tab {
 }
 
 impl Tab {
-    fn load(cwd: PathBuf, show_hidden: bool) -> Tab {
-        let entries = entry::read_dir(&cwd, show_hidden).unwrap_or_default();
-        Tab {
+    /// A tab showing `cwd`. If it can't be read the tab starts empty and the
+    /// error comes back so the caller can say why.
+    fn load(cwd: PathBuf, show_hidden: bool) -> (Tab, Option<io::Error>) {
+        let mut tab = Tab {
             cwd,
-            entries,
+            entries: Vec::new(),
             cursor: 0,
-        }
+        };
+        let err = tab.reload(show_hidden).err();
+        (tab, err)
     }
 
-    fn refresh(&mut self, show_hidden: bool) {
-        self.entries = entry::read_dir(&self.cwd, show_hidden).unwrap_or_default();
-        if self.cursor >= self.entries.len() {
-            self.cursor = self.entries.len().saturating_sub(1);
+    /// Re-read the folder. The cursor stays on the same file if it's still
+    /// there; otherwise it stays at the same position (so after a delete it
+    /// lands on the next entry). On error nothing changes.
+    fn reload(&mut self, show_hidden: bool) -> io::Result<()> {
+        let entries = entry::read_dir(&self.cwd, show_hidden)?;
+        let keep = self.selected().map(|e| e.path.clone());
+        self.entries = entries;
+        match keep.and_then(|p| self.entries.iter().position(|e| e.path == p)) {
+            Some(i) => self.cursor = i,
+            None => self.cursor = self.cursor.min(self.entries.len().saturating_sub(1)),
         }
+        Ok(())
     }
 
     pub fn selected(&self) -> Option<&Entry> {
@@ -119,8 +129,9 @@ impl App {
             icons: IconTheme::Nerd,
         };
         let sidebar = build_sidebar(&home);
+        let (tab, err) = Tab::load(start, settings.show_hidden);
         let mut app = App {
-            tabs: vec![Tab::load(start, settings.show_hidden)],
+            tabs: vec![tab],
             active: 0,
             focus: Focus::Main,
             sidebar,
@@ -134,6 +145,10 @@ impl App {
             pending: None,
         };
         app.set_status("welcome to lazyfm. the keys are down at the bottom.".to_string());
+        if let Some(err) = err {
+            let msg = format!("can't read {}: {err}", app.tab().cwd.display());
+            app.set_status(msg);
+        }
         Ok(app)
     }
 
@@ -185,7 +200,7 @@ impl App {
             Action::ToggleHidden => {
                 self.settings.show_hidden = !self.settings.show_hidden;
                 let hidden = self.settings.show_hidden;
-                self.tab_mut().refresh(hidden);
+                self.refresh_all();
                 let msg = if hidden {
                     "hidden files: revealed. the skeletons are out."
                 } else {
@@ -194,8 +209,7 @@ impl App {
                 self.set_status(msg.to_string());
             }
             Action::Refresh => {
-                let hidden = self.settings.show_hidden;
-                self.tab_mut().refresh(hidden);
+                self.refresh_all();
                 self.set_status("refreshed. fresh off the disk.".to_string());
             }
             Action::FocusNext => self.focus = self.focus.next(),
@@ -210,7 +224,7 @@ impl App {
             Action::NewTab => {
                 let cwd = self.tab().cwd.clone();
                 let hidden = self.settings.show_hidden;
-                self.tabs.push(Tab::load(cwd, hidden));
+                self.tabs.push(Tab::load(cwd, hidden).0);
                 self.active = self.tabs.len() - 1;
                 let msg = format!(
                     "tab {} opened. tabs in a terminal, very meta.",
@@ -232,11 +246,13 @@ impl App {
             Action::NextTab => {
                 if !self.tabs.is_empty() {
                     self.active = (self.active + 1) % self.tabs.len();
+                    self.refresh_tab(self.active);
                 }
             }
             Action::PrevTab => {
                 if !self.tabs.is_empty() {
                     self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+                    self.refresh_tab(self.active);
                 }
             }
             Action::CycleIconTheme => {
@@ -739,10 +755,7 @@ impl App {
             Err(err) => format!("couldn't launch {program}: {err}"),
         };
         self.set_status(msg);
-        let hidden = self.settings.show_hidden;
-        let path = launch.path.clone();
-        self.tab_mut().refresh(hidden);
-        self.select_path(&path);
+        self.refresh_keep(&launch.path);
     }
 
     /// Put the cursor on `path` if it's in the current listing.
@@ -796,8 +809,7 @@ impl App {
         match result {
             Ok(_) => {
                 self.set_status(format!("deleted \"{}\". gone.", entry.name));
-                let hidden = self.settings.show_hidden;
-                self.tab_mut().refresh(hidden);
+                self.refresh_all();
             }
             Err(err) => self.set_status(format!("delete failed: {err}")),
         }
@@ -893,16 +905,51 @@ impl App {
         }
     }
 
-    /// Refresh entries, then park the cursor on `path` when it still exists.
+    /// Refresh every tab, then park the active tab's cursor on `path` when
+    /// it's there (e.g. the file that was just created or pasted).
     fn refresh_keep(&mut self, path: &Path) {
-        let hidden = self.settings.show_hidden;
-        self.tab_mut().refresh(hidden);
+        self.refresh_all();
         self.select_path(path);
     }
 
+    /// Re-read every tab, not just the active one: a file op in one tab can
+    /// change what another tab is showing.
+    fn refresh_all(&mut self) {
+        for i in 0..self.tabs.len() {
+            self.refresh_tab(i);
+        }
+    }
+
+    /// Re-read one tab. If its folder is gone (deleted, unmounted), the tab
+    /// moves up to the closest folder that still exists.
+    fn refresh_tab(&mut self, i: usize) {
+        let hidden = self.settings.show_hidden;
+        let Err(err) = self.tabs[i].reload(hidden) else {
+            return;
+        };
+        let gone = !self.tabs[i].cwd.is_dir();
+        let msg = format!("can't read {}: {err}", self.tabs[i].cwd.display());
+        self.set_status(msg);
+        if gone {
+            let tab = &mut self.tabs[i];
+            while !tab.cwd.is_dir() {
+                if !tab.cwd.pop() {
+                    break;
+                }
+            }
+            tab.cursor = 0;
+            let _ = tab.reload(hidden);
+        }
+    }
+
     fn go_parent(&mut self) {
-        if let Some(parent) = self.tab().cwd.parent().map(Path::to_path_buf) {
-            self.chdir(parent);
+        let old = self.tab().cwd.clone();
+        if let Some(parent) = old.parent().map(Path::to_path_buf) {
+            // land on the folder we just came out of, like every other file
+            // manager does.
+            if self.chdir(parent) {
+                self.select_path(&old);
+            }
         } else {
             self.set_status("this is / . above here is just vibes.".to_string());
         }
@@ -915,17 +962,29 @@ impl App {
         }
     }
 
-    fn chdir(&mut self, path: PathBuf) {
+    /// Switch the active tab to `path`. The folder is read first, so one that
+    /// can't be opened (no permission, gone) is reported and we stay put.
+    /// Returns whether it worked.
+    fn chdir(&mut self, path: PathBuf) -> bool {
         if !path.is_dir() {
             let msg = format!("{} is not a directory.", path.display());
             self.set_status(msg);
-            return;
+            return false;
         }
-        let hidden = self.settings.show_hidden;
-        let tab = self.tab_mut();
-        tab.cwd = path;
-        tab.cursor = 0;
-        tab.refresh(hidden);
+        match entry::read_dir(&path, self.settings.show_hidden) {
+            Ok(entries) => {
+                let tab = self.tab_mut();
+                tab.cwd = path;
+                tab.entries = entries;
+                tab.cursor = 0;
+                true
+            }
+            Err(err) => {
+                let msg = format!("can't open {}: {err}", path.display());
+                self.set_status(msg);
+                false
+            }
+        }
     }
 }
 
@@ -1175,6 +1234,57 @@ mod tests {
         app.paste();
         assert!(dir.join("a.txt").exists());
         assert!(!dir.join("a (2).txt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn going_up_lands_on_the_folder_you_left() {
+        let dir = scratch("up");
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        let mut app = App::new().unwrap();
+        app.chdir(dir.join("c"));
+        app.handle_key(key(KeyCode::Char('h')));
+        assert_eq!(app.tab().cwd, dir);
+        assert_eq!(app.tab().selected().unwrap().name, "c");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_folders_are_reported_and_you_stay_put() {
+        // root can read anything, so this only means something as a user.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("locked");
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut app = App::new().unwrap();
+        app.chdir(dir.clone());
+        assert!(!app.chdir(locked.clone()));
+        assert_eq!(app.tab().cwd, dir);
+        assert!(app.log.last().unwrap().contains("can't open"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn other_tabs_see_changes_and_climb_out_of_deleted_folders() {
+        let dir = scratch("tabs");
+        std::fs::create_dir_all(dir.join("doomed")).unwrap();
+        let mut app = App::new().unwrap();
+        app.chdir(dir.join("doomed"));
+        app.handle_key(key(KeyCode::Char('n'))); // tab 2, also in doomed
+        app.chdir(dir.clone());
+        app.do_new("fresh.txt".to_string(), false);
+        // tab 1 is in doomed; delete doomed from tab 2 and refresh.
+        std::fs::remove_dir_all(dir.join("doomed")).unwrap();
+        app.handle_key(key(KeyCode::Char('r')));
+        assert_eq!(app.tabs[0].cwd, dir);
+        assert!(app.tabs[0].entries.iter().any(|e| e.name == "fresh.txt"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
