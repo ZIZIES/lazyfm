@@ -686,7 +686,9 @@ impl App {
             self.set_status("same name. nothing changed.".to_string());
             return;
         }
-        if dest.exists() {
+        // on a case-insensitive filesystem (macos) "foo" -> "Foo" finds the
+        // same file at dest. that's a case-only rename, not a collision.
+        if fsops::taken(&dest) && !fsops::same_file(&entry.path, &dest) {
             self.set_status(format!("\"{new_name}\" already exists."));
             return;
         }
@@ -745,11 +747,19 @@ impl App {
             self.set_status("can't paste that.".to_string());
             return;
         };
+        if fsops::is_inside(&dir, &clip.path) {
+            self.set_status(format!("can't paste \"{name}\" into itself."));
+            return;
+        }
+        if clip.cut && clip.path.parent() == Some(dir.as_path()) {
+            self.set_status(format!("\"{name}\" is already here."));
+            return;
+        }
         let dest = fsops::unique_path(&dir, &name);
         let result = if clip.cut {
-            fsops::move_path(&clip.path, &dest)
+            fsops::move_path(&clip.path, &dest, &mut |_| {})
         } else {
-            fsops::copy_path(&clip.path, &dest)
+            fsops::copy_path(&clip.path, &dest, &mut |_| {})
         };
         match result {
             Ok(_) => {
@@ -772,7 +782,7 @@ impl App {
         }
         let what = if folder { "folder" } else { "file" };
         let path = self.tab().cwd.join(&name);
-        if path.exists() {
+        if fsops::taken(&path) {
             self.set_status(format!("\"{name}\" already exists."));
             return;
         }
@@ -1041,6 +1051,40 @@ mod tests {
         app.do_new("b.txt".to_string(), false);
         assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"keep");
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pasting_a_folder_into_itself_is_refused() {
+        let dir = scratch("self");
+        std::fs::create_dir_all(dir.join("d/sub")).unwrap();
+        std::fs::write(dir.join("d/precious.txt"), b"keep").unwrap();
+        for cut in [false, true] {
+            let mut app = App::new().unwrap();
+            app.chdir(dir.clone());
+            select(&mut app, "d");
+            app.set_clipboard(cut);
+            for target in [dir.join("d"), dir.join("d/sub")] {
+                app.chdir(target.clone());
+                app.paste();
+                assert!(!target.join("d").exists(), "cut={cut} into {target:?}");
+            }
+        }
+        assert_eq!(std::fs::read(dir.join("d/precious.txt")).unwrap(), b"keep");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cut_and_paste_in_the_same_folder_does_nothing() {
+        let dir = scratch("samedir");
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        let mut app = App::new().unwrap();
+        app.chdir(dir.clone());
+        select(&mut app, "a.txt");
+        app.set_clipboard(true);
+        app.paste();
+        assert!(dir.join("a.txt").exists());
+        assert!(!dir.join("a (2).txt").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
