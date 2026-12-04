@@ -8,7 +8,7 @@ repository = "https://github.com/ZIZIES/lazyfm"
 readme = "README.md"
 keywords = ["tui", "file-manager", "terminal", "cli", "ratatui"]
 categories = ["command-line-utilities"]
-rust-version = "1.85"
+rust-version = "1.88"
 exclude = ["demo.gif", "demo.tape"]
 
 [dependencies]

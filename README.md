@@ -20,7 +20,7 @@ heads up: most of this was built with ai while i learn rust. code feedback is ve
 cargo install lazyfm --locked
 ```
 
-needs rust 1.85+ (edition 2024). unix only (linux/macos), no windows.
+needs rust 1.88+. unix only (linux/macos), no windows.
 
 ## keys
 
