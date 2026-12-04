@@ -441,7 +441,8 @@ fn preview_lines(app: &App) -> Vec<Line<'static>> {
 
 fn draw_log(frame: &mut Frame, area: Rect, app: &App) {
     let progress = app.job.as_ref().map(job_line);
-    let capacity = area.height.saturating_sub(2) as usize - usize::from(progress.is_some());
+    let capacity =
+        (area.height.saturating_sub(2) as usize).saturating_sub(usize::from(progress.is_some()));
     let start = app.log.len().saturating_sub(capacity);
     let mut lines: Vec<Line> = app.log[start..]
         .iter()

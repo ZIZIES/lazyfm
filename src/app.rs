@@ -1247,7 +1247,10 @@ impl App {
                     break;
                 }
             }
+            // a different folder now: the old filter and marks don't apply.
             tab.cursor = 0;
+            tab.filter.clear();
+            tab.marked.clear();
             let _ = tab.reload(hidden);
         }
     }
