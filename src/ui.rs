@@ -11,8 +11,9 @@ use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Para
 
 use crate::app::{App, Focus};
 use crate::entry::Entry;
-use crate::icons;
+use crate::icons::{self, Kind};
 use crate::overlay::{Confirm, Menu, Overlay, Prompt};
+use crate::preview::Preview;
 
 const LEFT_W: u16 = 26;
 const RIGHT_W: u16 = 38;
@@ -50,6 +51,8 @@ fn draw_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay) {
         Overlay::Menu(menu) => draw_menu(frame, area, menu),
         Overlay::Prompt(prompt) => draw_prompt(frame, area, prompt),
         Overlay::Confirm(confirm) => draw_confirm(frame, area, confirm),
+        // typing a filter: shown in the main panel's border, not as a popup.
+        Overlay::Filter => {}
     }
 }
 
@@ -150,16 +153,21 @@ fn draw_top(frame: &mut Frame, area: Rect, app: &mut App) {
     let show_left = area.width >= SHOW_LEFT_AT;
     let show_right = area.width >= SHOW_RIGHT_AT;
 
+    // the preview gets a third of a wide screen, but never less than RIGHT_W.
+    let right_w = RIGHT_W.max(area.width / 3);
     let constraints: Vec<Constraint> = match (show_left, show_right) {
         (true, true) => vec![
             Constraint::Length(LEFT_W),
             Constraint::Min(20),
-            Constraint::Length(RIGHT_W),
+            Constraint::Length(right_w),
         ],
         (true, false) => vec![Constraint::Length(LEFT_W), Constraint::Min(20)],
-        (false, true) => vec![Constraint::Min(20), Constraint::Length(RIGHT_W)],
+        (false, true) => vec![Constraint::Min(20), Constraint::Length(right_w)],
         (false, false) => vec![Constraint::Min(10)],
     };
+    if show_right {
+        app.update_preview();
+    }
 
     let cols = Layout::horizontal(constraints).split(area);
     let mut idx = 0;
@@ -296,77 +304,174 @@ fn pixel(c: char) -> Option<Color> {
 fn draw_main(frame: &mut Frame, area: Rect, app: &App) {
     let tab = app.tab();
     let focused = app.focus == Focus::Main;
+    let mark_style = Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
 
     let items: Vec<ListItem> = tab
         .entries
         .iter()
         .map(|e| {
             let icon = icons::glyph(app.settings.icons, e);
+            let marked = tab.marked.contains(&e.path);
             let line = Line::from(vec![
-                Span::styled(format!("{} ", icon), icon_style(e)),
-                Span::styled(e.name.clone(), name_style(e)),
+                Span::styled(if marked { "+" } else { " " }, mark_style),
+                Span::styled(format!("{icon} "), icon_style(e)),
+                Span::styled(
+                    e.name.clone(),
+                    if marked { mark_style } else { name_style(e) },
+                ),
             ]);
             ListItem::new(line)
         })
         .collect();
 
     let title = format!(" {} ", shorten(&tab.cwd));
+    let mut block = panel(&title, focused);
+    if let Some(bottom) = main_bottom_title(app) {
+        block = block.title_bottom(bottom);
+    }
     let mut state = ListState::default();
     state.select(Some(tab.cursor));
 
     let list = List::new(items)
-        .block(panel(&title, focused))
+        .block(block)
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD))
-        .highlight_symbol("> ");
+        .highlight_symbol(">");
 
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+/// The main panel's bottom border: the filter (with a cursor while you're
+/// typing it) and how many entries are marked.
+fn main_bottom_title(app: &App) -> Option<Line<'static>> {
+    let tab = app.tab();
+    let typing = matches!(app.overlay, Some(Overlay::Filter));
+    let mut spans = Vec::new();
+    if typing || !tab.filter.is_empty() {
+        let style = Style::default().fg(Color::Yellow);
+        spans.push(Span::styled(format!(" /{}", tab.filter), style));
+        if typing {
+            spans.push(Span::styled(" ", style.add_modifier(Modifier::REVERSED)));
+        }
+        let shown = tab.entries.iter().filter(|e| e.name != "..").count();
+        spans.push(Span::styled(
+            format!(" {shown} match{} ", if shown == 1 { "" } else { "es" }),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    if !tab.marked.is_empty() {
+        spans.push(Span::styled(
+            format!(" {} marked ", tab.marked.len()),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    (!spans.is_empty()).then(|| Line::from(spans))
+}
+
 fn draw_right(frame: &mut Frame, area: Rect, app: &App) {
-    let focused = app.focus == Focus::Right;
+    let focused = false;
     let tab = app.tab();
     let (dirs, files) = tab.counts();
+    let dim = Style::default().fg(Color::DarkGray);
+    let bold = Style::default().add_modifier(Modifier::BOLD);
 
+    let mut summary = format!(
+        "{dirs} folder{} · {files} file{}",
+        if dirs == 1 { "" } else { "s" },
+        if files == 1 { "" } else { "s" }
+    );
+    if let Some((free, _total)) = fs_space(&tab.cwd) {
+        summary.push_str(&format!(" · {} free", human_size(free)));
+    }
     let mut lines = vec![
-        Line::from(Span::styled(
-            shorten(&tab.cwd),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        kv("entries", format!("{} total", tab.entries.len())),
-        kv("dirs", dirs.to_string()),
-        kv("files", files.to_string()),
+        Line::from(Span::styled(shorten(&tab.cwd), bold)),
+        Line::from(Span::styled(summary, dim)),
     ];
 
-    if let Some((free, total)) = fs_space(&tab.cwd) {
+    if let Some(sel) = tab.selected().filter(|e| e.name != "..") {
         lines.push(Line::from(""));
-        lines.push(kv("disk", format!("{} free", human_size(free))));
-        lines.push(kv("of", human_size(total)));
+        let mut header = vec![Span::styled(sel.name.clone(), bold)];
+        if !sel.is_dir {
+            header.push(Span::styled(format!("  {}", human_size(sel.size)), dim));
+        }
+        lines.push(Line::from(header));
+        lines.extend(preview_lines(app));
     }
 
-    if let Some(sel) = tab.selected()
-        && !sel.is_dir
-    {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "selection",
-            Style::default().fg(Color::DarkGray),
-        )));
-        lines.push(kv("name", sel.name.clone()));
-        lines.push(kv("size", human_size(sel.size)));
-    }
+    frame.render_widget(Paragraph::new(lines).block(panel("preview", focused)), area);
+}
 
-    frame.render_widget(Paragraph::new(lines).block(panel("info", focused)), area);
+fn preview_lines(app: &App) -> Vec<Line<'static>> {
+    let dim = Style::default().fg(Color::DarkGray);
+    match app.preview() {
+        None | Some(Preview::Nothing) => Vec::new(),
+        Some(Preview::Empty) => vec![Line::from(Span::styled("(empty)", dim))],
+        Some(Preview::Binary) => vec![Line::from(Span::styled("binary file, no preview.", dim))],
+        Some(Preview::Error(err)) => vec![Line::from(Span::styled(
+            format!("can't preview: {err}"),
+            Style::default().fg(Color::Red),
+        ))],
+        Some(Preview::Text(text)) => text
+            .iter()
+            .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(Color::Gray))))
+            .collect(),
+        Some(Preview::Folder { entries, more }) => {
+            let mut lines: Vec<Line> = entries
+                .iter()
+                .map(|e| {
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{} ", icons::glyph(app.settings.icons, e)),
+                            icon_style(e),
+                        ),
+                        Span::styled(e.name.clone(), name_style(e)),
+                    ])
+                })
+                .collect();
+            if *more > 0 {
+                lines.push(Line::from(Span::styled(format!("...and {more} more"), dim)));
+            }
+            lines
+        }
+    }
 }
 
 fn draw_log(frame: &mut Frame, area: Rect, app: &App) {
-    let capacity = area.height.saturating_sub(2) as usize;
+    let progress = app.job.as_ref().map(job_line);
+    let capacity =
+        (area.height.saturating_sub(2) as usize).saturating_sub(usize::from(progress.is_some()));
     let start = app.log.len().saturating_sub(capacity);
-    let lines: Vec<Line> = app.log[start..]
+    let mut lines: Vec<Line> = app.log[start..]
         .iter()
         .map(|m| Line::from(Span::styled(m.clone(), Style::default().fg(Color::Gray))))
         .collect();
+    if let Some(progress) = progress {
+        lines.push(progress);
+    }
     frame.render_widget(Paragraph::new(lines).block(panel("log", false)), area);
+}
+
+/// "copying 2/5  45%  1.2 G of 2.6 G" for the running job.
+fn job_line(job: &crate::jobs::Job) -> Line<'static> {
+    let mut text = format!("{} {}/{}", job.kind.doing(), job.item + 1, job.items);
+    if let Some(pct) = job.bytes.saturating_mul(100).checked_div(job.total) {
+        let pct = pct.min(100);
+        text.push_str(&format!(
+            "  {pct}%  {} of {}",
+            human_size(job.bytes),
+            human_size(job.total)
+        ));
+    }
+    text.push_str("...");
+    Line::from(Span::styled(
+        text,
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    ))
 }
 
 fn info_text(e: &Entry) -> Vec<Line<'static>> {
@@ -410,6 +515,10 @@ const MAIN_KEYS: &[Hint] = &[
     ("enter/l", "open"),
     ("h/bksp", "parent"),
     ("m", "menu"),
+    ("e", "edit"),
+    ("/", "filter"),
+    ("space", "mark"),
+    ("esc", "unfilter/unmark"),
     ("tab/S-tab", "pane"),
     (".", "hidden"),
     ("r", "refresh"),
@@ -432,12 +541,21 @@ const PROMPT_KEYS: &[Hint] = &[
 
 const CONFIRM_KEYS: &[Hint] = &[("y", "yes"), ("n/esc/enter", "no")];
 
+const FILTER_KEYS: &[Hint] = &[
+    ("type", "filter"),
+    ("↑/↓", "move"),
+    ("enter", "done"),
+    ("esc", "clear"),
+    ("^u", "erase"),
+];
+
 /// the keys that do something right now: whatever owns the keyboard decides.
 fn key_hints(app: &App) -> &'static [Hint] {
     match &app.overlay {
         Some(Overlay::Menu(_)) => MENU_KEYS,
         Some(Overlay::Prompt(_)) => PROMPT_KEYS,
         Some(Overlay::Confirm(_)) => CONFIRM_KEYS,
+        Some(Overlay::Filter) => FILTER_KEYS,
         None => MAIN_KEYS,
     }
 }
@@ -543,38 +661,62 @@ fn name_style(e: &Entry) -> Style {
 }
 
 fn icon_style(e: &Entry) -> Style {
-    let color = match icons::kind_key(e) {
-        "dir" => Color::Blue,
-        "symlink" => Color::Cyan,
-        "exec" | "git" => Color::Green,
-        "c" | "h" | "cpp" | "csharp" | "rust" | "go" | "zig" | "asm" | "wasm" => Color::LightYellow,
-        "python" | "java" | "kotlin" | "scala" | "ruby" | "php" | "lua" | "swift" => {
-            Color::LightRed
+    let color = match icons::kind(e) {
+        Kind::Dir => Color::Blue,
+        Kind::Symlink => Color::Cyan,
+        Kind::Exec | Kind::Git => Color::Green,
+        Kind::C
+        | Kind::H
+        | Kind::Cpp
+        | Kind::CSharp
+        | Kind::Rust
+        | Kind::Go
+        | Kind::Zig
+        | Kind::Asm
+        | Kind::Wasm => Color::LightYellow,
+        Kind::Python
+        | Kind::Java
+        | Kind::Kotlin
+        | Kind::Scala
+        | Kind::Ruby
+        | Kind::Php
+        | Kind::Lua
+        | Kind::Swift => Color::LightRed,
+        Kind::Js | Kind::Ts | Kind::React | Kind::Html | Kind::Css | Kind::Xml | Kind::Docker => {
+            Color::LightCyan
         }
-        "js" | "ts" | "react" | "html" | "css" | "xml" | "docker" => Color::LightCyan,
-        "image" | "video" | "model" => Color::Magenta,
-        "audio" => Color::LightGreen,
-        "archive" | "package" | "iso" | "torrent" => Color::Yellow,
-        "object" | "library" | "dll" | "binary" => Color::LightRed,
-        "sql" | "database" => Color::Cyan,
-        "lock" | "certificate" | "license" => Color::LightRed,
-        "spreadsheet" | "document" | "presentation" | "ebook" | "pdf" | "markdown" => {
-            Color::LightBlue
-        }
-        "font" => Color::LightMagenta,
+        Kind::Image | Kind::Video | Kind::Model => Color::Magenta,
+        Kind::Audio => Color::LightGreen,
+        Kind::Archive | Kind::Package | Kind::Iso | Kind::Torrent => Color::Yellow,
+        Kind::Object | Kind::Library | Kind::Dll | Kind::Binary => Color::LightRed,
+        Kind::Sql | Kind::Database => Color::Cyan,
+        Kind::Lock | Kind::Certificate | Kind::License => Color::LightRed,
+        Kind::Spreadsheet
+        | Kind::Document
+        | Kind::Presentation
+        | Kind::Ebook
+        | Kind::Pdf
+        | Kind::Markdown => Color::LightBlue,
+        Kind::Font => Color::LightMagenta,
         _ => Color::Gray,
     };
     Style::default().fg(color)
 }
 
+/// "/home/zion/code" -> "~/code". Compares whole path components, so
+/// "/home/zion2" stays as it is.
 fn shorten(path: &Path) -> String {
-    let s = path.display().to_string();
-    if let Ok(home) = std::env::var("HOME")
-        && let Some(rest) = s.strip_prefix(&home)
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    if let Some(home) = home.filter(|h| h.is_absolute() && h != Path::new("/"))
+        && let Ok(rest) = path.strip_prefix(&home)
     {
-        return format!("~{}", rest);
+        return if rest.as_os_str().is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rest.display())
+        };
     }
-    s
+    path.display().to_string()
 }
 
 fn synth_dir(path: &Path) -> Entry {
@@ -646,11 +788,31 @@ fn fs_space(path: &Path) -> Option<(u64, u64)> {
     Some((st.f_bavail as u64 * bsize, st.f_blocks as u64 * bsize))
 }
 
+/// Local time, like `ls -l` shows it. Falls back to utc if the c library
+/// can't work out the local time.
 fn format_time(t: SystemTime) -> String {
     let secs = t
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    let tt = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // localtime_r: the thread-safe localtime. fills `tm` from `tt` using the
+    // system timezone (or $TZ).
+    if !unsafe { libc::localtime_r(&raw const tt, &raw mut tm) }.is_null() {
+        return format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min
+        );
+    }
+    format_utc(secs)
+}
+
+fn format_utc(secs: i64) -> String {
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
     let (y, m, d) = civil_from_days(days);
@@ -683,6 +845,26 @@ mod tests {
 
     fn text(line: &Line) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn shorten_only_strips_whole_components() {
+        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+            return;
+        };
+        if home == Path::new("/") {
+            return;
+        }
+        assert_eq!(shorten(&home), "~");
+        assert_eq!(shorten(&home.join("code")), "~/code");
+        let sibling = format!("{}2", home.display());
+        assert_eq!(shorten(Path::new(&sibling)), sibling);
+    }
+
+    #[test]
+    fn utc_fallback_formats_dates() {
+        assert_eq!(format_utc(0), "1970-01-01 00:00 utc");
+        assert_eq!(format_utc(1_764_806_400), "2025-12-04 00:00 utc");
     }
 
     #[test]
