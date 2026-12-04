@@ -4,6 +4,7 @@ mod apps;
 mod entry;
 mod fsops;
 mod icons;
+mod jobs;
 mod keymap;
 mod overlay;
 mod ui;
@@ -41,8 +42,11 @@ fn main() -> io::Result<()> {
 fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
     let mut app = App::new()?;
     while !app.should_quit {
+        app.tick();
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
-        if event::poll(Duration::from_millis(250))? {
+        // redraw more often while a job is running, so its progress moves.
+        let wait = if app.job.is_some() { 100 } else { 250 };
+        if event::poll(Duration::from_millis(wait))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
                 Event::Mouse(mouse) => app.handle_mouse(mouse),

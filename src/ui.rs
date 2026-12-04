@@ -50,6 +50,8 @@ fn draw_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay) {
         Overlay::Menu(menu) => draw_menu(frame, area, menu),
         Overlay::Prompt(prompt) => draw_prompt(frame, area, prompt),
         Overlay::Confirm(confirm) => draw_confirm(frame, area, confirm),
+        // typing a filter: shown in the main panel's border, not as a popup.
+        Overlay::Filter => {}
     }
 }
 
@@ -296,30 +298,71 @@ fn pixel(c: char) -> Option<Color> {
 fn draw_main(frame: &mut Frame, area: Rect, app: &App) {
     let tab = app.tab();
     let focused = app.focus == Focus::Main;
+    let mark_style = Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
 
     let items: Vec<ListItem> = tab
         .entries
         .iter()
         .map(|e| {
             let icon = icons::glyph(app.settings.icons, e);
+            let marked = tab.marked.contains(&e.path);
             let line = Line::from(vec![
-                Span::styled(format!("{} ", icon), icon_style(e)),
-                Span::styled(e.name.clone(), name_style(e)),
+                Span::styled(if marked { "+" } else { " " }, mark_style),
+                Span::styled(format!("{icon} "), icon_style(e)),
+                Span::styled(
+                    e.name.clone(),
+                    if marked { mark_style } else { name_style(e) },
+                ),
             ]);
             ListItem::new(line)
         })
         .collect();
 
     let title = format!(" {} ", shorten(&tab.cwd));
+    let mut block = panel(&title, focused);
+    if let Some(bottom) = main_bottom_title(app) {
+        block = block.title_bottom(bottom);
+    }
     let mut state = ListState::default();
     state.select(Some(tab.cursor));
 
     let list = List::new(items)
-        .block(panel(&title, focused))
+        .block(block)
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD))
-        .highlight_symbol("> ");
+        .highlight_symbol(">");
 
     frame.render_stateful_widget(list, area, &mut state);
+}
+
+/// The main panel's bottom border: the filter (with a cursor while you're
+/// typing it) and how many entries are marked.
+fn main_bottom_title(app: &App) -> Option<Line<'static>> {
+    let tab = app.tab();
+    let typing = matches!(app.overlay, Some(Overlay::Filter));
+    let mut spans = Vec::new();
+    if typing || !tab.filter.is_empty() {
+        let style = Style::default().fg(Color::Yellow);
+        spans.push(Span::styled(format!(" /{}", tab.filter), style));
+        if typing {
+            spans.push(Span::styled(" ", style.add_modifier(Modifier::REVERSED)));
+        }
+        let shown = tab.entries.iter().filter(|e| e.name != "..").count();
+        spans.push(Span::styled(
+            format!(" {shown} match{} ", if shown == 1 { "" } else { "es" }),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    if !tab.marked.is_empty() {
+        spans.push(Span::styled(
+            format!(" {} marked ", tab.marked.len()),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    (!spans.is_empty()).then(|| Line::from(spans))
 }
 
 fn draw_right(frame: &mut Frame, area: Rect, app: &App) {
@@ -360,13 +403,37 @@ fn draw_right(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_log(frame: &mut Frame, area: Rect, app: &App) {
-    let capacity = area.height.saturating_sub(2) as usize;
+    let progress = app.job.as_ref().map(job_line);
+    let capacity = area.height.saturating_sub(2) as usize - usize::from(progress.is_some());
     let start = app.log.len().saturating_sub(capacity);
-    let lines: Vec<Line> = app.log[start..]
+    let mut lines: Vec<Line> = app.log[start..]
         .iter()
         .map(|m| Line::from(Span::styled(m.clone(), Style::default().fg(Color::Gray))))
         .collect();
+    if let Some(progress) = progress {
+        lines.push(progress);
+    }
     frame.render_widget(Paragraph::new(lines).block(panel("log", false)), area);
+}
+
+/// "copying 2/5  45%  1.2 G of 2.6 G" for the running job.
+fn job_line(job: &crate::jobs::Job) -> Line<'static> {
+    let mut text = format!("{} {}/{}", job.kind.doing(), job.item + 1, job.items);
+    if let Some(pct) = job.bytes.saturating_mul(100).checked_div(job.total) {
+        let pct = pct.min(100);
+        text.push_str(&format!(
+            "  {pct}%  {} of {}",
+            human_size(job.bytes),
+            human_size(job.total)
+        ));
+    }
+    text.push_str("...");
+    Line::from(Span::styled(
+        text,
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    ))
 }
 
 fn info_text(e: &Entry) -> Vec<Line<'static>> {
@@ -410,6 +477,10 @@ const MAIN_KEYS: &[Hint] = &[
     ("enter/l", "open"),
     ("h/bksp", "parent"),
     ("m", "menu"),
+    ("e", "edit"),
+    ("/", "filter"),
+    ("space", "mark"),
+    ("esc", "unfilter/unmark"),
     ("tab/S-tab", "pane"),
     (".", "hidden"),
     ("r", "refresh"),
@@ -432,12 +503,21 @@ const PROMPT_KEYS: &[Hint] = &[
 
 const CONFIRM_KEYS: &[Hint] = &[("y", "yes"), ("n/esc/enter", "no")];
 
+const FILTER_KEYS: &[Hint] = &[
+    ("type", "filter"),
+    ("↑/↓", "move"),
+    ("enter", "done"),
+    ("esc", "clear"),
+    ("^u", "erase"),
+];
+
 /// the keys that do something right now: whatever owns the keyboard decides.
 fn key_hints(app: &App) -> &'static [Hint] {
     match &app.overlay {
         Some(Overlay::Menu(_)) => MENU_KEYS,
         Some(Overlay::Prompt(_)) => PROMPT_KEYS,
         Some(Overlay::Confirm(_)) => CONFIRM_KEYS,
+        Some(Overlay::Filter) => FILTER_KEYS,
         None => MAIN_KEYS,
     }
 }

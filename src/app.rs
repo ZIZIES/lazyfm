@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use crate::apps::{self, Cmd};
 use crate::entry::{self, Entry};
 use crate::fsops;
 use crate::icons::IconTheme;
+use crate::jobs::{Finished, Item, Job, JobKind};
 use crate::overlay::{
     Confirm, ConfirmKind, Menu, MenuAction, MenuItem, Overlay, Prompt, PromptKind,
 };
@@ -41,8 +43,15 @@ impl Focus {
 
 pub struct Tab {
     pub cwd: PathBuf,
+    /// everything in the folder.
+    all: Vec<Entry>,
+    /// what's on screen: `all` minus whatever the filter hides.
     pub entries: Vec<Entry>,
     pub cursor: usize,
+    /// case-insensitive substring filter (`/`). empty = show everything.
+    pub filter: String,
+    /// entries marked with space. per folder: cleared when you leave it.
+    pub marked: BTreeSet<PathBuf>,
 }
 
 impl Tab {
@@ -51,8 +60,11 @@ impl Tab {
     fn load(cwd: PathBuf, show_hidden: bool) -> (Tab, Option<io::Error>) {
         let mut tab = Tab {
             cwd,
+            all: Vec::new(),
             entries: Vec::new(),
             cursor: 0,
+            filter: String::new(),
+            marked: BTreeSet::new(),
         };
         let err = tab.reload(show_hidden).err();
         (tab, err)
@@ -62,14 +74,68 @@ impl Tab {
     /// there; otherwise it stays at the same position (so after a delete it
     /// lands on the next entry). On error nothing changes.
     fn reload(&mut self, show_hidden: bool) -> io::Result<()> {
-        let entries = entry::read_dir(&self.cwd, show_hidden)?;
+        let all = entry::read_dir(&self.cwd, show_hidden)?;
+        self.marked.retain(|p| all.iter().any(|e| &e.path == p));
+        self.all = all;
+        self.apply_filter();
+        Ok(())
+    }
+
+    /// Show a different folder: new listing, no filter, no marks.
+    fn switch_to(&mut self, cwd: PathBuf, all: Vec<Entry>) {
+        self.cwd = cwd;
+        self.all = all;
+        self.filter.clear();
+        self.marked.clear();
+        self.cursor = 0;
+        self.apply_filter();
+    }
+
+    /// Rebuild `entries` from `all` and the filter, keeping the cursor on the
+    /// same file when it's still visible.
+    fn apply_filter(&mut self) {
         let keep = self.selected().map(|e| e.path.clone());
-        self.entries = entries;
+        let needle = self.filter.to_lowercase();
+        self.entries = self
+            .all
+            .iter()
+            .filter(|e| {
+                needle.is_empty() || e.name == ".." || e.name.to_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect();
         match keep.and_then(|p| self.entries.iter().position(|e| e.path == p)) {
             Some(i) => self.cursor = i,
             None => self.cursor = self.cursor.min(self.entries.len().saturating_sub(1)),
         }
-        Ok(())
+    }
+
+    /// While typing a filter: jump to the first match (skipping `..`).
+    fn filter_changed(&mut self) {
+        self.apply_filter();
+        self.cursor = self
+            .entries
+            .iter()
+            .position(|e| e.name != "..")
+            .unwrap_or(0);
+    }
+
+    /// What an action applies to: the marked entries if there are any (in
+    /// listing order), otherwise the entry under the cursor. Never `..`.
+    pub fn targets(&self) -> Vec<Entry> {
+        if self.marked.is_empty() {
+            self.selected()
+                .filter(|e| e.name != "..")
+                .cloned()
+                .into_iter()
+                .collect()
+        } else {
+            self.all
+                .iter()
+                .filter(|e| self.marked.contains(&e.path))
+                .cloned()
+                .collect()
+        }
     }
 
     pub fn selected(&self) -> Option<&Entry> {
@@ -94,7 +160,7 @@ pub struct Settings {
 
 #[derive(Clone)]
 pub struct Clipboard {
-    pub path: PathBuf,
+    pub paths: Vec<PathBuf>,
     pub cut: bool,
 }
 
@@ -118,6 +184,8 @@ pub struct App {
     pub status: String,
     pub log: Vec<String>,
     pub pending: Option<Launch>,
+    /// the copy/move/trash/delete running in the background, if any.
+    pub job: Option<Job>,
 }
 
 impl App {
@@ -143,6 +211,7 @@ impl App {
             status: String::new(),
             log: Vec::new(),
             pending: None,
+            job: None,
         };
         app.set_status("welcome to lazyfm. the keys are down at the bottom.".to_string());
         if let Some(err) = err {
@@ -183,7 +252,7 @@ impl App {
             _ => action,
         };
         match action {
-            Action::Quit => self.should_quit = true,
+            Action::Quit => self.quit(),
             Action::Down => self.move_cursor(1),
             Action::Up => self.move_cursor(-1),
             Action::PageDown => self.move_cursor(20),
@@ -196,6 +265,12 @@ impl App {
             Action::Enter => self.enter(),
             Action::Menu => self.open_menu(),
             Action::Edit => self.edit_selected(),
+            Action::Filter => {
+                self.focus = Focus::Main;
+                self.overlay = Some(Overlay::Filter);
+            }
+            Action::Mark => self.toggle_mark(),
+            Action::Escape => self.escape(),
             Action::Parent => self.go_parent(),
             Action::ToggleHidden => {
                 self.settings.show_hidden = !self.settings.show_hidden;
@@ -276,7 +351,11 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if self.overlay.is_some() {
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(|o| !matches!(o, Overlay::Filter))
+        {
             return;
         }
         match mouse.kind {
@@ -313,6 +392,7 @@ impl App {
             Some(Overlay::Menu(_)) => self.handle_menu_key(key),
             Some(Overlay::Prompt(_)) => self.handle_prompt_key(key),
             Some(Overlay::Confirm(_)) => self.handle_confirm_key(key),
+            Some(Overlay::Filter) => self.handle_filter_key(key),
             None => {}
         }
     }
@@ -386,9 +466,17 @@ impl App {
                 self.overlay = None;
                 self.start_prompt(PromptKind::Rename);
             }
-            MenuAction::Delete => {
+            MenuAction::Trash => {
                 self.overlay = None;
-                self.start_confirm();
+                self.trash_targets();
+            }
+            MenuAction::DeleteForever => {
+                self.overlay = None;
+                self.confirm_delete_forever();
+            }
+            MenuAction::Unmark => {
+                self.overlay = None;
+                self.tab_mut().marked.clear();
             }
             MenuAction::Copy => {
                 self.overlay = None;
@@ -416,6 +504,11 @@ impl App {
     }
 
     fn open_menu(&mut self) {
+        let marked = self.tab().marked.len();
+        if marked > 0 {
+            self.open_marked_menu(marked);
+            return;
+        }
         let selected = self
             .tab()
             .selected()
@@ -432,7 +525,7 @@ impl App {
         items.extend([
             MenuItem::new("open with...", MenuAction::OpenWith),
             MenuItem::new("rename", MenuAction::Rename),
-            MenuItem::new("delete", MenuAction::Delete),
+            MenuItem::new("move to trash", MenuAction::Trash),
             MenuItem::new("copy", MenuAction::Copy),
             MenuItem::new("cut", MenuAction::Cut),
             MenuItem::new("new...", MenuAction::New),
@@ -440,6 +533,23 @@ impl App {
         ]);
         self.overlay = Some(Overlay::Menu(Menu {
             title: format!(" {name} "),
+            items,
+            cursor: 0,
+            parent: None,
+        }));
+    }
+
+    /// The menu when entries are marked: everything here acts on all of them.
+    fn open_marked_menu(&mut self, count: usize) {
+        let items = vec![
+            MenuItem::new("copy", MenuAction::Copy),
+            MenuItem::new("cut", MenuAction::Cut),
+            MenuItem::new("move to trash", MenuAction::Trash),
+            MenuItem::new("delete forever...", MenuAction::DeleteForever),
+            MenuItem::new("unmark all", MenuAction::Unmark),
+        ];
+        self.overlay = Some(Overlay::Menu(Menu {
+            title: format!(" {count} marked "),
             items,
             cursor: 0,
             parent: None,
@@ -494,15 +604,23 @@ impl App {
     }
 
     fn open_more_menu(&mut self) {
-        let items = vec![MenuItem::new(self.paste_label(), MenuAction::Paste)];
+        let items = vec![
+            MenuItem::new(self.paste_label(), MenuAction::Paste),
+            MenuItem::new("delete forever...", MenuAction::DeleteForever),
+        ];
         self.push_submenu(" more ".to_string(), items);
     }
 
-    fn paste_label(&self) -> &'static str {
+    fn paste_label(&self) -> String {
         match &self.clipboard {
-            Some(clip) if clip.cut => "paste (move here)",
-            Some(_) => "paste (copy here)",
-            None => "paste",
+            Some(clip) => {
+                let verb = if clip.cut { "move" } else { "copy" };
+                match clip.paths.len() {
+                    1 => format!("paste ({verb} here)"),
+                    n => format!("paste ({verb} {n} here)"),
+                }
+            }
+            None => "paste".to_string(),
         }
     }
 
@@ -616,24 +734,29 @@ impl App {
         }
     }
 
-    fn start_confirm(&mut self) {
-        let Some(entry) = self.tab().selected().cloned() else {
-            return;
-        };
-        let what = if entry.is_dir && !entry.is_symlink {
-            "directory"
-        } else {
-            "file"
+    fn confirm_delete_forever(&mut self) {
+        let targets = self.tab().targets();
+        let message = match targets.as_slice() {
+            [] => return,
+            [one] => {
+                let what = if one.is_dir && !one.is_symlink {
+                    "folder"
+                } else {
+                    "file"
+                };
+                format!("delete {what} \"{}\" forever? cannot be undone.", one.name)
+            }
+            many => format!("delete {} items forever? cannot be undone.", many.len()),
         };
         self.overlay = Some(Overlay::Confirm(Confirm {
-            kind: ConfirmKind::Delete,
-            title: " delete ".to_string(),
-            message: format!("delete {what} \"{}\"? cannot be undone.", entry.name),
+            kind: ConfirmKind::Delete(targets.into_iter().map(|e| e.path).collect()),
+            title: " delete forever ".to_string(),
+            message,
         }));
     }
 
     fn handle_confirm_key(&mut self, key: KeyEvent) {
-        // only an explicit 'y' destroys anything; everything else is "no".
+        // only an explicit 'y' does anything; everything else is "no".
         let yes = match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => true,
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Enter => false,
@@ -642,12 +765,152 @@ impl App {
         let Some(Overlay::Confirm(confirm)) = self.overlay.take() else {
             return;
         };
-        if yes {
-            match confirm.kind {
-                ConfirmKind::Delete => self.delete_selected(),
-            }
-        } else {
+        if !yes {
             self.set_status("no harm done.".to_string());
+            return;
+        }
+        match confirm.kind {
+            ConfirmKind::Delete(paths) => {
+                self.tab_mut().marked.clear();
+                let items = paths
+                    .into_iter()
+                    .map(|src| Item { src, dst: None })
+                    .collect();
+                self.start_job(JobKind::Delete, items);
+            }
+            ConfirmKind::Quit => self.should_quit = true,
+        }
+    }
+
+    // ---- filter and marks ------------------------------------------------
+
+    fn handle_filter_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.tab_mut().filter.clear();
+                self.tab_mut().apply_filter();
+                self.overlay = None;
+            }
+            KeyCode::Enter => self.overlay = None,
+            KeyCode::Down => self.move_cursor(1),
+            KeyCode::Up => self.move_cursor(-1),
+            KeyCode::Backspace => {
+                self.tab_mut().filter.pop();
+                self.tab_mut().filter_changed();
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.tab_mut().filter.clear();
+                self.tab_mut().filter_changed();
+            }
+            KeyCode::Char(c) if !ctrl => {
+                self.tab_mut().filter.push(c);
+                self.tab_mut().filter_changed();
+            }
+            _ => {}
+        }
+    }
+
+    /// Mark/unmark the entry under the cursor, then move down so holding
+    /// space marks a run of files.
+    fn toggle_mark(&mut self) {
+        let Some(entry) = self.tab().selected().filter(|e| e.name != "..").cloned() else {
+            return;
+        };
+        let tab = self.tab_mut();
+        if !tab.marked.remove(&entry.path) {
+            tab.marked.insert(entry.path);
+        }
+        self.move_cursor(1);
+    }
+
+    /// Esc outside of menus: drop the filter first, then the marks.
+    fn escape(&mut self) {
+        let tab = self.tab_mut();
+        if !tab.filter.is_empty() {
+            tab.filter.clear();
+            tab.apply_filter();
+        } else if !tab.marked.is_empty() {
+            tab.marked.clear();
+        }
+    }
+
+    fn quit(&mut self) {
+        if let Some(job) = &self.job {
+            self.overlay = Some(Overlay::Confirm(Confirm {
+                kind: ConfirmKind::Quit,
+                title: " quit ".to_string(),
+                message: format!("still {}. quit anyway? it stops halfway.", job.kind.doing()),
+            }));
+        } else {
+            self.should_quit = true;
+        }
+    }
+
+    // ---- background jobs -------------------------------------------------
+
+    /// True (and says so) when a job is already running.
+    fn busy(&mut self) -> bool {
+        let Some(job) = &self.job else {
+            return false;
+        };
+        let msg = format!("still {}. wait for it to finish.", job.kind.doing());
+        self.set_status(msg);
+        true
+    }
+
+    fn start_job(&mut self, kind: JobKind, items: Vec<Item>) {
+        if items.is_empty() || self.busy() {
+            return;
+        }
+        self.job = Some(Job::start(kind, items));
+    }
+
+    /// Called every tick by the main loop: pick up job progress, and when the
+    /// job's done, log how it went and refresh.
+    pub fn tick(&mut self) {
+        let Some(job) = &mut self.job else {
+            return;
+        };
+        let Some(finished) = job.poll() else {
+            return;
+        };
+        self.job = None;
+        self.finish_job(finished);
+    }
+
+    fn finish_job(&mut self, finished: Finished) {
+        let Finished { kind, done, errors } = finished;
+        let what = match done.as_slice() {
+            [one] => format!(
+                "\"{}\"",
+                one.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            many => format!("{} items", many.len()),
+        };
+        if !done.is_empty() {
+            let mut msg = format!("{} {what}.", kind.done());
+            if kind == JobKind::Trash {
+                msg.push_str(" (it's in your trash if you want it back.)");
+            }
+            self.set_status(msg);
+        }
+        let shown = 3;
+        for err in errors.iter().take(shown) {
+            self.set_status(format!("{} failed: {err}", kind.doing()));
+        }
+        if errors.len() > shown {
+            self.set_status(format!("...and {} more failed.", errors.len() - shown));
+        }
+        if kind == JobKind::Move && errors.is_empty() {
+            self.clipboard = None;
+        }
+        match (kind, done.first()) {
+            (JobKind::Copy | JobKind::Move, Some(first)) => {
+                let first = first.clone();
+                self.refresh_keep(&first);
+            }
+            _ => self.refresh_all(),
         }
     }
 
@@ -797,35 +1060,36 @@ impl App {
         }
     }
 
-    fn delete_selected(&mut self) {
-        let Some(entry) = self.tab().selected().cloned() else {
+    fn trash_targets(&mut self) {
+        let targets = self.tab().targets();
+        if targets.is_empty() || self.busy() {
             return;
-        };
-        let result = if entry.is_dir && !entry.is_symlink {
-            std::fs::remove_dir_all(&entry.path)
-        } else {
-            std::fs::remove_file(&entry.path)
-        };
-        match result {
-            Ok(_) => {
-                self.set_status(format!("deleted \"{}\". gone.", entry.name));
-                self.refresh_all();
-            }
-            Err(err) => self.set_status(format!("delete failed: {err}")),
         }
+        self.tab_mut().marked.clear();
+        let items = targets
+            .into_iter()
+            .map(|e| Item {
+                src: e.path,
+                dst: None,
+            })
+            .collect();
+        self.start_job(JobKind::Trash, items);
     }
 
     fn set_clipboard(&mut self, cut: bool) {
-        let Some(entry) = self.tab().selected().cloned() else {
-            return;
+        let targets = self.tab().targets();
+        let what = match targets.as_slice() {
+            [] => return,
+            [one] => format!("\"{}\"", one.name),
+            many => format!("{} items", many.len()),
         };
         let verb = if cut { "cut" } else { "copied" };
         self.clipboard = Some(Clipboard {
-            path: entry.path.clone(),
+            paths: targets.into_iter().map(|e| e.path).collect(),
             cut,
         });
-        let msg = format!("{verb} \"{}\". paste it from the more menu.", entry.name);
-        self.set_status(msg);
+        self.tab_mut().marked.clear();
+        self.set_status(format!("{verb} {what}. paste it from the more menu."));
     }
 
     fn paste(&mut self) {
@@ -833,40 +1097,44 @@ impl App {
             self.set_status("clipboard is empty. copy or cut something first.".to_string());
             return;
         };
+        if self.busy() {
+            return;
+        }
         let dir = self.tab().cwd.clone();
-        let Some(name) = clip
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-        else {
-            self.set_status("can't paste that.".to_string());
-            return;
-        };
-        if fsops::is_inside(&dir, &clip.path) {
-            self.set_status(format!("can't paste \"{name}\" into itself."));
-            return;
-        }
-        if clip.cut && clip.path.parent() == Some(dir.as_path()) {
-            self.set_status(format!("\"{name}\" is already here."));
-            return;
-        }
-        let dest = fsops::unique_path(&dir, &name);
-        let result = if clip.cut {
-            fsops::move_path(&clip.path, &dest, &mut |_| {})
-        } else {
-            fsops::copy_path(&clip.path, &dest, &mut |_| {})
-        };
-        match result {
-            Ok(_) => {
-                let verb = if clip.cut { "moved" } else { "copied" };
-                self.set_status(format!("{verb} \"{name}\" here."));
-                if clip.cut {
-                    self.clipboard = None;
-                }
-                self.refresh_keep(&dest);
+        let mut items = Vec::new();
+        for src in &clip.paths {
+            let Some(name) = src.file_name().map(|n| n.to_string_lossy().to_string()) else {
+                self.set_status(format!("can't paste {}.", src.display()));
+                continue;
+            };
+            if fsops::is_inside(&dir, src) {
+                // refuse the whole paste: half of it would be a surprise too.
+                self.set_status(format!("can't paste \"{name}\" into itself."));
+                return;
             }
-            Err(err) => self.set_status(format!("paste failed: {err}")),
+            if clip.cut && src.parent() == Some(dir.as_path()) {
+                self.set_status(format!("\"{name}\" is already here."));
+                continue;
+            }
+            // pick names now, before anything's written, and make sure two
+            // sources can't both get the same one.
+            let mut dst = fsops::unique_path(&dir, &name);
+            let mut n = 2;
+            while items.iter().any(|i: &Item| i.dst.as_ref() == Some(&dst)) {
+                dst = fsops::unique_path(&dir, &format!("{name} ({n})"));
+                n += 1;
+            }
+            items.push(Item {
+                src: src.clone(),
+                dst: Some(dst),
+            });
         }
+        let kind = if clip.cut {
+            JobKind::Move
+        } else {
+            JobKind::Copy
+        };
+        self.start_job(kind, items);
     }
 
     /// Create an empty file or folder named `name` in the current directory.
@@ -973,10 +1241,7 @@ impl App {
         }
         match entry::read_dir(&path, self.settings.show_hidden) {
             Ok(entries) => {
-                let tab = self.tab_mut();
-                tab.cwd = path;
-                tab.entries = entries;
-                tab.cursor = 0;
+                self.tab_mut().switch_to(path, entries);
                 true
             }
             Err(err) => {
@@ -1039,6 +1304,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lazyfm-app-{name}-{nanos}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Wait for the background job (if any) to finish, like the main loop would.
+    fn settle(app: &mut App) {
+        for _ in 0..2000 {
+            app.tick();
+            if app.job.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("job never finished");
     }
 
     fn select(app: &mut App, name: &str) {
@@ -1149,7 +1426,9 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Enter));
         app.handle_key(key(KeyCode::Enter));
+        settle(&mut app);
         assert_eq!(std::fs::read(dir.join("dest/a.txt")).unwrap(), b"data");
+        assert_eq!(app.tab().selected().unwrap().name, "a.txt");
         assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"data");
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1234,6 +1513,93 @@ mod tests {
         app.paste();
         assert!(dir.join("a.txt").exists());
         assert!(!dir.join("a (2).txt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn filter_narrows_the_list_and_esc_brings_everything_back() {
+        let dir = scratch("filter");
+        for name in ["alpha.rs", "beta.rs", "Gamma.txt"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let mut app = App::new().unwrap();
+        app.chdir(dir.clone());
+        app.handle_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "GA");
+        let names: Vec<_> = app.tab().entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["..", "Gamma.txt"]);
+        assert_eq!(app.tab().selected().unwrap().name, "Gamma.txt");
+
+        // enter keeps the filter and goes back to normal keys.
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.overlay.is_none());
+        assert_eq!(app.tab().entries.len(), 2);
+
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.tab().entries.len(), 4);
+        assert_eq!(app.tab().selected().unwrap().name, "Gamma.txt");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn marked_files_get_copied_together() {
+        let dir = scratch("marks");
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let mut app = App::new().unwrap();
+        app.chdir(dir.clone());
+        select(&mut app, "a");
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char(' '))); // cursor moved to b
+        assert_eq!(app.tab().marked.len(), 2);
+
+        // the menu now acts on the marks; first item is copy.
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(menu(&app).title, " 2 marked ");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.tab().marked.is_empty());
+
+        app.chdir(dir.join("out"));
+        app.paste();
+        settle(&mut app);
+        assert_eq!(std::fs::read(dir.join("out/a")).unwrap(), b"a");
+        assert_eq!(std::fs::read(dir.join("out/b")).unwrap(), b"b");
+        assert!(!dir.join("out/c").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn delete_forever_asks_first_and_only_y_deletes() {
+        let dir = scratch("forever");
+        std::fs::write(dir.join("x"), b"").unwrap();
+        let mut app = App::new().unwrap();
+        app.chdir(dir.clone());
+        select(&mut app, "x");
+        app.confirm_delete_forever();
+        app.handle_key(key(KeyCode::Enter)); // enter means no
+        settle(&mut app);
+        assert!(dir.join("x").exists());
+        app.confirm_delete_forever();
+        app.handle_key(key(KeyCode::Char('y')));
+        settle(&mut app);
+        assert!(!dir.join("x").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn quitting_during_a_job_asks_first() {
+        let dir = scratch("busyquit");
+        let mut app = App::new().unwrap();
+        app.chdir(dir.clone());
+        // a job that's "running" as far as the app can tell.
+        app.job = Some(Job::start(JobKind::Delete, Vec::new()));
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.should_quit);
+        assert!(matches!(app.overlay, Some(Overlay::Confirm(_))));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.should_quit);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -87,9 +87,20 @@ pub fn tree_size(path: &Path) -> u64 {
 
 /// Copy a file, symlink, or directory tree. `tick` gets called with the
 /// number of bytes written after every chunk.
+///
+/// If the copy fails partway, the half-made copy at `dst` is removed, so a
+/// failure doesn't leave a truncated file that looks like the real thing.
+/// The one exception is "already exists": then `dst` was never ours.
 pub fn copy_path(src: &Path, dst: &Path, tick: &mut dyn FnMut(u64)) -> io::Result<()> {
     let mut buf = vec![0u8; CHUNK];
-    copy_rec(src, dst, &mut buf, tick)
+    let result = copy_rec(src, dst, &mut buf, tick);
+    if let Err(err) = &result
+        && err.kind() != io::ErrorKind::AlreadyExists
+        && taken(dst)
+    {
+        let _ = remove_path(dst);
+    }
+    result
 }
 
 fn copy_rec(src: &Path, dst: &Path, buf: &mut [u8], tick: &mut dyn FnMut(u64)) -> io::Result<()> {
