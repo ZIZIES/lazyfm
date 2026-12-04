@@ -372,7 +372,7 @@ fn main_bottom_title(app: &App) -> Option<Line<'static>> {
 }
 
 fn draw_right(frame: &mut Frame, area: Rect, app: &App) {
-    let focused = app.focus == Focus::Right;
+    let focused = false;
     let tab = app.tab();
     let (dirs, files) = tab.counts();
     let dim = Style::default().fg(Color::DarkGray);
@@ -684,14 +684,20 @@ fn icon_style(e: &Entry) -> Style {
     Style::default().fg(color)
 }
 
+/// "/home/zion/code" -> "~/code". Compares whole path components, so
+/// "/home/zion2" stays as it is.
 fn shorten(path: &Path) -> String {
-    let s = path.display().to_string();
-    if let Ok(home) = std::env::var("HOME")
-        && let Some(rest) = s.strip_prefix(&home)
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    if let Some(home) = home.filter(|h| h.is_absolute() && h != Path::new("/"))
+        && let Ok(rest) = path.strip_prefix(&home)
     {
-        return format!("~{}", rest);
+        return if rest.as_os_str().is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rest.display())
+        };
     }
-    s
+    path.display().to_string()
 }
 
 fn synth_dir(path: &Path) -> Entry {
@@ -763,11 +769,31 @@ fn fs_space(path: &Path) -> Option<(u64, u64)> {
     Some((st.f_bavail as u64 * bsize, st.f_blocks as u64 * bsize))
 }
 
+/// Local time, like `ls -l` shows it. Falls back to utc if the c library
+/// can't work out the local time.
 fn format_time(t: SystemTime) -> String {
     let secs = t
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    let tt = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // localtime_r: the thread-safe localtime. fills `tm` from `tt` using the
+    // system timezone (or $TZ).
+    if !unsafe { libc::localtime_r(&raw const tt, &raw mut tm) }.is_null() {
+        return format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min
+        );
+    }
+    format_utc(secs)
+}
+
+fn format_utc(secs: i64) -> String {
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
     let (y, m, d) = civil_from_days(days);
@@ -800,6 +826,26 @@ mod tests {
 
     fn text(line: &Line) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn shorten_only_strips_whole_components() {
+        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+            return;
+        };
+        if home == Path::new("/") {
+            return;
+        }
+        assert_eq!(shorten(&home), "~");
+        assert_eq!(shorten(&home.join("code")), "~/code");
+        let sibling = format!("{}2", home.display());
+        assert_eq!(shorten(Path::new(&sibling)), sibling);
+    }
+
+    #[test]
+    fn utc_fallback_formats_dates() {
+        assert_eq!(format_utc(0), "1970-01-01 00:00 utc");
+        assert_eq!(format_utc(1_764_806_400), "2025-12-04 00:00 utc");
     }
 
     #[test]

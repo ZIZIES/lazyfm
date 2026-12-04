@@ -23,6 +23,46 @@ impl IconTheme {
             IconTheme::Emoji => "emoji",
         }
     }
+
+    pub fn from_label(label: &str) -> Option<IconTheme> {
+        [IconTheme::Ascii, IconTheme::Nerd, IconTheme::Emoji]
+            .into_iter()
+            .find(|t| t.label() == label.trim())
+    }
+}
+
+/// Where the last icon theme picked with `i` is remembered:
+/// $XDG_STATE_HOME/lazyfm/icons, usually ~/.local/state/lazyfm/icons.
+/// It's state, not config: lazyfm writes it, you never have to.
+fn theme_file() -> Option<std::path::PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
+        })?;
+    Some(state.join("lazyfm").join("icons"))
+}
+
+/// The theme to start with: $LAZYFM_ICONS if set, then whatever `i` picked
+/// last time, then nerd.
+pub fn saved_theme() -> IconTheme {
+    let from_env = std::env::var("LAZYFM_ICONS")
+        .ok()
+        .and_then(|v| IconTheme::from_label(&v));
+    let from_file = || {
+        let text = std::fs::read_to_string(theme_file()?).ok()?;
+        IconTheme::from_label(&text)
+    };
+    from_env.or_else(from_file).unwrap_or(IconTheme::Nerd)
+}
+
+pub fn save_theme(theme: IconTheme) -> std::io::Result<()> {
+    let file = theme_file().ok_or_else(|| std::io::Error::other("no $HOME"))?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(file, theme.label())
 }
 
 pub fn kind_key(entry: &Entry) -> &'static str {
@@ -34,7 +74,7 @@ pub fn kind_key(entry: &Entry) -> &'static str {
         "dir"
     } else if named == "makefile"
         || named.starts_with("makefile.")
-        || named == "gnu makefile"
+        || named == "gnumakefile"
         || named == "cmakelists.txt"
         || named == "justfile"
     {
@@ -1741,6 +1781,7 @@ mod tests {
             ("Cargo.toml", "cargo"),
             ("LICENSE", "license"),
             ("Makefile", "make"),
+            ("GNUmakefile", "make"),
         ] {
             assert_eq!(kind_key(&file(name)), expected, "{name}");
         }

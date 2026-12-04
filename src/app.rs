@@ -17,27 +17,19 @@ use crate::overlay::{
 };
 use crate::preview::{self, Preview};
 
+/// Which panel the keys go to. The preview on the right has nothing to
+/// select, so it's not part of the cycle.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Left,
     Main,
-    Right,
 }
 
 impl Focus {
-    fn next(self) -> Self {
+    fn other(self) -> Self {
         match self {
             Focus::Left => Focus::Main,
-            Focus::Main => Focus::Right,
-            Focus::Right => Focus::Left,
-        }
-    }
-
-    fn prev(self) -> Self {
-        match self {
-            Focus::Left => Focus::Right,
             Focus::Main => Focus::Left,
-            Focus::Right => Focus::Main,
         }
     }
 }
@@ -184,7 +176,6 @@ pub struct App {
     pub should_quit: bool,
     pub overlay: Option<Overlay>,
     pub clipboard: Option<Clipboard>,
-    pub status: String,
     pub log: Vec<String>,
     pub pending: Option<Launch>,
     /// the copy/move/trash/delete running in the background, if any.
@@ -217,7 +208,7 @@ impl App {
         };
         let settings = Settings {
             show_hidden: false,
-            icons: IconTheme::Nerd,
+            icons: crate::icons::saved_theme(),
         };
         let sidebar = build_sidebar(&home);
         let (tab, err) = Tab::load(start, settings.show_hidden);
@@ -231,7 +222,6 @@ impl App {
             should_quit: false,
             overlay: None,
             clipboard: None,
-            status: String::new(),
             log: Vec::new(),
             pending: None,
             job: None,
@@ -283,8 +273,8 @@ impl App {
         }
     }
 
+    /// Add a line to the log panel (the last 200 are kept).
     pub fn set_status(&mut self, msg: String) {
-        self.status = msg.clone();
         self.log.push(msg);
         if self.log.len() > 200 {
             self.log.drain(0..self.log.len() - 200);
@@ -334,8 +324,7 @@ impl App {
                 self.refresh_all();
                 self.set_status("refreshed. fresh off the disk.".to_string());
             }
-            Action::FocusNext => self.focus = self.focus.next(),
-            Action::FocusPrev => self.focus = self.focus.prev(),
+            Action::FocusNext | Action::FocusPrev => self.focus = self.focus.other(),
             Action::SidebarDown => {
                 if !self.sidebar.is_empty() {
                     self.sidebar_cursor = (self.sidebar_cursor + 1).min(self.sidebar.len() - 1);
@@ -379,7 +368,13 @@ impl App {
             }
             Action::CycleIconTheme => {
                 self.settings.icons = self.settings.icons.next();
-                let msg = format!("icon theme: {}", self.settings.icons.label());
+                let msg = match crate::icons::save_theme(self.settings.icons) {
+                    Ok(()) => format!("icon theme: {}", self.settings.icons.label()),
+                    Err(err) => format!(
+                        "icon theme: {} (couldn't remember it: {err})",
+                        self.settings.icons.label()
+                    ),
+                };
                 self.set_status(msg);
             }
         }
@@ -1310,21 +1305,80 @@ fn edit_label() -> String {
 
 fn build_sidebar(home: &str) -> Vec<Place> {
     let home = PathBuf::from(home);
-    let candidates = [
+    let user_dirs = read_user_dirs(&home);
+    let user_dir = |key: &str, default: &str| {
+        user_dirs
+            .iter()
+            .find(|(k, _)| k == key)
+            .map_or_else(|| home.join(default), |(_, p)| p.clone())
+    };
+    let videos = if cfg!(target_os = "macos") {
+        "Movies"
+    } else {
+        "Videos"
+    };
+    let mut candidates = vec![
         ("home", home.clone()),
         ("root", PathBuf::from("/")),
-        ("downloads", home.join("Downloads")),
-        ("documents", home.join("Documents")),
+        ("downloads", user_dir("DOWNLOAD", "Downloads")),
+        ("documents", user_dir("DOCUMENTS", "Documents")),
         ("projects", home.join("Projects")),
-        ("dvds", home.join("dvds")),
-        ("media", PathBuf::from("/run/media").join(user_name())),
+        ("projects", home.join("projects")),
+        ("desktop", user_dir("DESKTOP", "Desktop")),
+        ("pictures", user_dir("PICTURES", "Pictures")),
+        ("music", user_dir("MUSIC", "Music")),
+        ("videos", user_dir("VIDEOS", videos)),
     ];
-    candidates
-        .into_iter()
-        .filter(|(_, p)| p.is_dir())
-        .map(|(name, path)| Place {
-            name: name.to_string(),
-            path,
+    if cfg!(target_os = "macos") {
+        candidates.push(("volumes", PathBuf::from("/Volumes")));
+    } else {
+        // udisks mounts usb drives in one of these, depending on the distro.
+        candidates.push(("media", PathBuf::from("/run/media").join(user_name())));
+        candidates.push(("media", PathBuf::from("/media").join(user_name())));
+    }
+
+    let mut places: Vec<Place> = Vec::new();
+    for (name, path) in candidates {
+        // xdg says a user dir set to $HOME means "disabled".
+        let disabled = path == home && name != "home";
+        let seen = places.iter().any(|p| p.path == path || p.name == name);
+        if !disabled && !seen && path.is_dir() {
+            places.push(Place {
+                name: name.to_string(),
+                path,
+            });
+        }
+    }
+    places
+}
+
+/// The xdg user dirs (~/.config/user-dirs.dirs), as ("DOWNLOAD", path)
+/// pairs. That's where a desktop keeps "Downloads" when it's been renamed
+/// or translated. Missing file = no pairs, and the defaults get used.
+fn read_user_dirs(home: &Path) -> Vec<(String, PathBuf)> {
+    let config = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    std::fs::read_to_string(config.join("user-dirs.dirs"))
+        .map(|text| parse_user_dirs(&text, home))
+        .unwrap_or_default()
+}
+
+/// Lines look like `XDG_DOWNLOAD_DIR="$HOME/Downloads"`.
+fn parse_user_dirs(text: &str, home: &Path) -> Vec<(String, PathBuf)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim().strip_prefix("XDG_")?.strip_suffix("_DIR")?;
+            let value = value.trim().trim_matches('"');
+            let path = match value.strip_prefix("$HOME") {
+                Some(rest) => home.join(rest.trim_start_matches('/')),
+                None => PathBuf::from(value),
+            };
+            path.is_absolute().then(|| (key.to_string(), path))
         })
         .collect()
 }
@@ -1648,6 +1702,24 @@ mod tests {
         app.handle_key(key(KeyCode::Char('y')));
         assert!(app.should_quit);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn user_dirs_file_is_parsed() {
+        let home = Path::new("/home/z");
+        let text = "# comment\nXDG_DOWNLOAD_DIR=\"$HOME/Téléchargements\"\nXDG_MUSIC_DIR=\"/mnt/music\"\nXDG_DESKTOP_DIR=\"$HOME/\"\njunk\n";
+        let dirs = parse_user_dirs(text, home);
+        assert_eq!(
+            dirs,
+            vec![
+                (
+                    "DOWNLOAD".to_string(),
+                    PathBuf::from("/home/z/Téléchargements")
+                ),
+                ("MUSIC".to_string(), PathBuf::from("/mnt/music")),
+                ("DESKTOP".to_string(), PathBuf::from("/home/z/")),
+            ]
+        );
     }
 
     #[test]
