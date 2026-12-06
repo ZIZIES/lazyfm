@@ -1,23 +1,31 @@
 //! Modal overlays: the entry action menu, text prompts, and yes/no confirms.
 //!
 //! Overlays live on `App.overlay` and, while present, swallow all key input.
+//! `Filter` is the odd one out: it's the "typing a filter" mode, drawn in the
+//! main panel instead of as a popup.
 //! A menu may carry a `parent`, which turns Esc/Left into "go back one level"
 //! instead of "close everything" (the open-with and more submenus rely on this).
+
+use std::path::PathBuf;
 
 pub enum Overlay {
     Menu(Menu),
     Prompt(Prompt),
     Confirm(Confirm),
+    Filter,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum MenuAction {
     Open,
+    Edit,
     OpenWith,
     OpenWithApp(String),
     OpenWithCustom,
     Rename,
-    Delete,
+    Trash,
+    DeleteForever,
+    Unmark,
     Copy,
     Cut,
     More,
@@ -65,9 +73,12 @@ pub struct Prompt {
     pub cursor: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ConfirmKind {
-    Delete,
+    /// delete these for good.
+    Delete(Vec<PathBuf>),
+    /// quit while a job is still running.
+    Quit,
 }
 
 pub struct Confirm {
